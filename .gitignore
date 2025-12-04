@@ -1,0 +1,43 @@
+# OS / Editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Python basics
+__pycache__/
+*.py[cod]
+*.egg-info/
+.python-version
+.env
+.venv/
+venv/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# Data and artifacts (do not commit datasets or heavy training artifacts)
+data/
+catboost_info/
+**/catboost_info/
+models/
+artifacts/
+outputs/
+checkpoints/
+
+# Logs
+logs/
+*.log
+*.tfevents*
+
+# Office temporary files
+~$*
+*.tmp
+
+# Jupyter notebooks (if any)
+.ipynb_checkpoints/
+*.ipynb_checkpoints
+
+# Results and figures (optional - uncomment if you don't want to commit these)
+# results/
+# figures/
+

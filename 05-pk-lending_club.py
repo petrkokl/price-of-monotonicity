@@ -1,0 +1,484 @@
+# %%
+import random
+import catboost as cb
+import lightgbm as lgb
+import xgboost as xgb
+import pandas as pd
+import numpy as np
+import json
+from pathlib import Path
+from monotonicity_core import (
+    get_or_train_model,
+    calculate_metrics,
+    calculate_pom,
+    paired_bootstrap,
+    plot_pom_violin,
+    plot_reliability_grid,
+    plot_ice_pdp_custom,
+    print_bootstrap_report,
+    bootstrap_result_to_row,
+    bootstrap_summary_to_df,
+    samples_to_long,
+)
+# %%
+# %%
+BASE_DIR = Path(__file__).resolve().parent
+# %%
+MODELS_DIR = BASE_DIR / 'models' / 'lending_club'
+MODELS_DIR.mkdir(parents=True, exist_ok=True)
+
+FORCE_RETRAIN = False
+TRAIN_IF_MISSING = True
+# %%
+SEED = 42
+random.seed(SEED)
+np.random.seed(SEED)
+# %%
+df = (pd.read_csv("./data/lending_club/LC_loans_granting_model_dataset.csv", dtype={
+    "id": "str", "issue_d": "str", "revenue": "float", "dti_n": "float",
+    "loan_amnt": "float", "fico_n": "float", "emp_length": "str",
+    "purpose": "str", "home_ownership_n": "str", "desc": "str"})
+  .assign(issue_d=lambda df_: pd.to_datetime(df_['issue_d'].str.replace(r'(\d{2})$', r'20\1'), 
+                                     errors='raise', format='%b-%Y'),
+         issue_year=lambda df_: df_['issue_d'].dt.year                            
+         )
+  [['issue_d', 'issue_year', 'revenue', 'dti_n', 'loan_amnt', 'fico_n', 'emp_length', 'purpose', 
+  'home_ownership_n','addr_state', 'Default']]
+)
+
+features_list = ['revenue', 'dti_n', 'loan_amnt', 'fico_n', 'emp_length', 'purpose', 
+                'home_ownership_n','addr_state']
+# %%
+df["issue_year"].value_counts().sort_index()
+# %%
+len(df)
+
+# %%
+# Chronological split: X_test are loans issued in 2017-2018
+train_mask = df['issue_year'].between(2000, 2016, inclusive='left')
+test_mask = df['issue_year'].between(2017, 2019, inclusive='left')
+
+df_train = df.loc[train_mask].copy()
+df_test = df.loc[test_mask].copy()
+
+X_train, y_train = df_train[features_list], df_train['Default']
+X_test, y_test = df_test[features_list], df_test['Default']
+X, y = df[features_list], df['Default']
+# %%
+df_train.issue_year.value_counts().sort_index()
+# %%
+df_test.issue_year.value_counts().sort_index()
+# %%
+
+# %%
+dataset_summary = pd.DataFrame([{
+    'Dataset': 'Lending Club (Zenodo)',
+    'Description': 'Loan default vs fully paid (Zenodo curated)',
+    'n_train': int(len(X_train)),
+    'n_test': int(len(X_test)),
+    'n_features': int(len(features_list)),
+    'positive_rate': float(df['Default'].mean()),
+    'Split': 'Chronological: train 2007–2015, test 2017–2018',
+    'Temporal': 'Yes',
+    'Source': 'Zenodo (DOI 10.5281/zenodo.11295916)',
+}])
+
+print("\nDataset summary:")
+print(dataset_summary.to_string(index=False))
+# %%
+monotone_constraints_best = {
+    # Income & Financial Capacity
+    'revenue': -1,           # Higher income → lower default risk (more repayment capacity)
+    'fico_n': -1,            # Higher FICO → lower risk (better credit history)
+    # Debt Burden  
+    'dti_n': 1,              # Higher DTI → higher risk (more financial stress)
+}
+# %%
+CATEGORICAL_FEATURES = ["emp_length", "purpose", "home_ownership_n","addr_state"]
+# %%
+# %%
+# Comprehensive grid search parameters
+# Expanded, representative grids with equal search-space size across libraries (4^4 = 256 combos)
+param_grid_xgb = {
+    'learning_rate': [0.01, 0.03, 0.05, 0.1],
+    'n_estimators': [200, 500, 1000, 1500],
+    # Choose 5 values to keep parity; spans shallow→deeper with aligned max capacity
+    'max_depth': [3, 5, 6, 8],
+    'reg_lambda': [0.0, 0.1, 1.0, 5.0],
+}
+
+param_grid_lgb = {
+    'learning_rate': [0.01, 0.03, 0.05, 0.1],
+    'n_estimators': [200, 500, 1000, 1500],
+    # 5 values; aligns upper capacity with ~512 leaves
+    'num_leaves': [31, 63, 127, 255],
+    'min_child_samples': [10, 20, 30, 50],
+}
+
+param_grid_cb = {
+    'learning_rate': [0.01, 0.03, 0.05, 0.1],
+    'n_estimators': [200, 500, 1000, 1500],  # alias of 'iterations'
+    'depth': [4, 5, 6, 8],
+    'l2_leaf_reg': [1.0, 3.0, 5.0, 10.0],
+}
+
+# %%
+X_train_xgb = X_train.astype({col: 'category' for col in CATEGORICAL_FEATURES})
+X_test_xgb = X_test.astype({col: 'category' for col in CATEGORICAL_FEATURES})
+X_train_lgb = X_train.astype({col: 'category' for col in CATEGORICAL_FEATURES})
+X_test_lgb = X_test.astype({col: 'category' for col in CATEGORICAL_FEATURES})
+X_xgb = X.astype({col: 'category' for col in CATEGORICAL_FEATURES})
+
+# %%
+# %%
+# Model 1: Unconstrained XGBoost (load-or-train)
+best_xgb_uncon, _ = get_or_train_model(
+    name='xgb_uncon',
+    base_estimator=xgb.XGBClassifier(random_state=SEED, eval_metric='logloss', n_jobs=-1, enable_categorical=True, tree_method='hist'),
+    param_grid=param_grid_xgb,
+    X_tr=X_train_xgb,
+    y_tr=y_train,
+    models_dir=MODELS_DIR,
+    force_retrain=FORCE_RETRAIN,
+    train_if_missing=TRAIN_IF_MISSING,
+)
+
+# Predictions
+y_proba_uncon = best_xgb_uncon.predict_proba(X_test_xgb)[:, 1]
+
+# Validate constraints (XGB unconstrained): should be empty/None
+try:
+    print(f"XGBoost Unconstrained - monotone_constraints: {best_xgb_uncon.get_xgb_params().get('monotone_constraints', None)}")
+except Exception as e:
+    print(f"XGBoost Unconstrained - could not read constraints: {e}")
+
+# %%
+# %%
+# Model 2: Best Monotone Constraints XGBoost (load-or-train)
+best_xgb_best, _ = get_or_train_model(
+    name='xgb_best',
+    base_estimator=xgb.XGBClassifier(random_state=SEED, eval_metric='logloss', n_jobs=-1,
+                                     monotone_constraints=monotone_constraints_best, enable_categorical=True, tree_method='hist'),
+    param_grid=param_grid_xgb,
+    X_tr=X_train_xgb,
+    y_tr=y_train,
+    models_dir=MODELS_DIR,
+    force_retrain=FORCE_RETRAIN,
+    train_if_missing=TRAIN_IF_MISSING,
+)
+
+# Predictions
+y_proba_best = best_xgb_best.predict_proba(X_test_xgb)[:, 1]
+
+# Validate constraints (XGB constrained)
+try:
+    constraints = best_xgb_best.get_xgb_params().get('monotone_constraints', None)
+    print(f"XGBoost Constrained - monotone_constraints set? {'yes' if constraints else 'no'} -> {constraints}")
+except Exception as e:
+    print(f"XGBoost Constrained - could not read constraints: {e}")
+
+# %%
+# %%
+# XGBoost ablation (wrong sign) — always run
+wrong_constraints = {feat: -int(sign) for feat, sign in monotone_constraints_best.items()}
+best_xgb_wrong, _ = get_or_train_model(
+    name='xgb_wrong',
+    base_estimator=xgb.XGBClassifier(random_state=SEED, eval_metric='logloss', n_jobs=-1,
+                                     monotone_constraints=wrong_constraints, enable_categorical=True, tree_method='hist'),
+    param_grid=param_grid_xgb,
+    X_tr=X_train_xgb,
+    y_tr=y_train,
+    models_dir=MODELS_DIR,
+    force_retrain=FORCE_RETRAIN,
+    train_if_missing=TRAIN_IF_MISSING,
+)
+y_proba_wrong = best_xgb_wrong.predict_proba(X_test_xgb)[:, 1]
+try:
+    print(f"XGBoost Wrong-sign - monotone_constraints set? {'yes' if best_xgb_wrong.get_xgb_params().get('monotone_constraints', None) else 'no'} -> {best_xgb_wrong.get_xgb_params().get('monotone_constraints', None)}")
+except Exception as e:
+    print(f"XGBoost Wrong-sign - could not read constraints: {e}")
+
+# %%
+# LightGBM Models
+
+# LightGBM Unconstrained (load-or-train)
+best_lgb_uncon, _ = get_or_train_model(
+    name='lgb_uncon',
+    base_estimator=lgb.LGBMClassifier(random_state=SEED, n_jobs=-1, verbose=-1, deterministic=True),
+    param_grid=param_grid_lgb,
+    X_tr=X_train_lgb,
+    y_tr=y_train,
+    models_dir=MODELS_DIR,
+    force_retrain=FORCE_RETRAIN,
+    train_if_missing=TRAIN_IF_MISSING,
+)
+y_proba_lgb_uncon = best_lgb_uncon.predict_proba(X_test_lgb)[:, 1]
+
+# %%
+# LightGBM Constrained
+# Convert constraints to LightGBM format (list of ints)
+lgb_constraints = []
+for feature in X.columns:
+    if feature in monotone_constraints_best:
+        lgb_constraints.append(monotone_constraints_best[feature])
+    else:
+        lgb_constraints.append(0)
+
+best_lgb_best, _ = get_or_train_model(
+    name='lgb_best',
+    base_estimator=lgb.LGBMClassifier(random_state=SEED, n_jobs=-1, verbose=-1,
+                                      deterministic=True, monotone_constraints=lgb_constraints),
+    param_grid=param_grid_lgb,
+    X_tr=X_train_lgb,
+    y_tr=y_train,
+    models_dir=MODELS_DIR,
+    force_retrain=FORCE_RETRAIN,
+    train_if_missing=TRAIN_IF_MISSING,
+)
+y_proba_lgb_best = best_lgb_best.predict_proba(X_test_lgb)[:, 1]
+
+# Validate constraints (LightGBM)
+try:
+    print(f"LightGBM Unconstrained - monotone_constraints (get_params): {best_lgb_uncon.get_params().get('monotone_constraints', None)}")
+    booster = getattr(best_lgb_uncon, 'booster_', None)
+    print(f"LightGBM Unconstrained - monotone_constraints (booster.params): {booster.params.get('monotone_constraints', None) if booster is not None else None}")
+except Exception as e:
+    print(f"LightGBM Unconstrained - could not read constraints: {e}")
+try:
+    print(f"LightGBM Constrained - monotone_constraints (get_params): {best_lgb_best.get_params().get('monotone_constraints', None)}")
+    booster = getattr(best_lgb_best, 'booster_', None)
+    print(f"LightGBM Constrained - monotone_constraints (booster.params): {booster.params.get('monotone_constraints', None) if booster is not None else None}")
+except Exception as e:
+    print(f"LightGBM Constrained - could not read constraints: {e}")
+# %%
+# CatBoost Models
+
+# CatBoost Unconstrained (load-or-train)
+best_cb_uncon, _ = get_or_train_model(
+    name='cb_uncon',
+    base_estimator=cb.CatBoostClassifier(random_seed=SEED, verbose=False, allow_writing_files=False, 
+                        cat_features=CATEGORICAL_FEATURES),
+    param_grid=param_grid_cb,
+    X_tr=X_train,
+    y_tr=y_train,
+    models_dir=MODELS_DIR,
+    force_retrain=FORCE_RETRAIN,
+    train_if_missing=TRAIN_IF_MISSING,
+)
+y_proba_cb_uncon = best_cb_uncon.predict_proba(X_test)[:, 1]
+
+
+# CatBoost Constrained
+best_cb_best, _ = get_or_train_model(
+    name='cb_best',
+    base_estimator=cb.CatBoostClassifier(random_seed=SEED, verbose=False, allow_writing_files=False,
+                                monotone_constraints=monotone_constraints_best, 
+                                cat_features=CATEGORICAL_FEATURES),
+    param_grid=param_grid_cb,
+    X_tr=X_train,
+    y_tr=y_train,
+    models_dir=MODELS_DIR,
+    force_retrain=FORCE_RETRAIN,
+    train_if_missing=TRAIN_IF_MISSING,
+)
+y_proba_cb_best = best_cb_best.predict_proba(X_test)[:, 1]
+
+# Validate constraints (CatBoost)
+try:
+    print(f"CatBoost Unconstrained - monotone_constraints: {best_cb_uncon.get_all_params().get('monotone_constraints', None)}")
+except Exception as e:
+    print(f"CatBoost Unconstrained - could not read constraints: {e}")
+try:
+    print(f"CatBoost Constrained - monotone_constraints: {best_cb_best.get_all_params().get('monotone_constraints', None)}")
+except Exception as e:
+    print(f"CatBoost Constrained - could not read constraints: {e}")
+
+# %%
+# Calculate metrics for all models
+metrics_xgb_uncon = calculate_metrics(y_test, y_proba_uncon, "XGBoost Unconstrained")
+metrics_xgb_best = calculate_metrics(y_test, y_proba_best, "XGBoost Constrained")
+metrics_lgb_uncon = calculate_metrics(y_test, y_proba_lgb_uncon, "LightGBM Unconstrained")
+metrics_lgb_best = calculate_metrics(y_test, y_proba_lgb_best, "LightGBM Constrained")
+metrics_cb_uncon = calculate_metrics(y_test, y_proba_cb_uncon, "CatBoost Unconstrained")
+metrics_cb_best = calculate_metrics(y_test, y_proba_cb_best, "CatBoost Constrained")
+
+# Metrics for wrong-sign ablation
+metrics_xgb_wrong = calculate_metrics(y_test, y_proba_wrong, "XGBoost Wrong-sign")
+
+# Create comparison DataFrame
+results_df = pd.DataFrame([
+    metrics_xgb_uncon, metrics_xgb_best, metrics_xgb_wrong,
+    metrics_lgb_uncon, metrics_lgb_best,
+    metrics_cb_uncon, metrics_cb_best
+])
+
+print(results_df.round(4))
+
+# %%
+# Calculate PoM for all libraries
+pom_xgb = calculate_pom(metrics_xgb_uncon, metrics_xgb_best, "XGBoost")
+pom_xgb_wrong = calculate_pom(metrics_xgb_uncon, metrics_xgb_wrong, "XGBoost (wrong vs uncon)")
+pom_lgb = calculate_pom(metrics_lgb_uncon, metrics_lgb_best, "LightGBM")
+pom_cb = calculate_pom(metrics_cb_uncon, metrics_cb_best, "CatBoost")
+
+# Create comprehensive PoM comparison
+pom_results = pd.DataFrame([pom_xgb, pom_xgb_wrong, pom_lgb, pom_cb])
+print(pom_results.round(4))
+
+# %%
+# Run paired bootstrap for all libraries (return samples for violin plots)
+bootstrap_xgb = paired_bootstrap(y_test, y_proba_uncon, y_proba_best, return_samples=True)
+bootstrap_lgb = paired_bootstrap(y_test, y_proba_lgb_uncon, y_proba_lgb_best, return_samples=True)
+bootstrap_cb = paired_bootstrap(y_test, y_proba_cb_uncon, y_proba_cb_best, return_samples=True)
+bootstrap_xgb_wrong = paired_bootstrap(y_test, y_proba_uncon, y_proba_wrong, return_samples=True)
+
+# %%
+print_bootstrap_report("XGBoost", bootstrap_xgb)
+print_bootstrap_report("LightGBM", bootstrap_lgb)
+print_bootstrap_report("CatBoost", bootstrap_cb)
+print_bootstrap_report("XGBoost Wrong-sign", bootstrap_xgb_wrong)
+
+print("\nNote: [CI≠0] indicates the 95% CI excludes 0 (statistically detectable effect).")
+
+# %%
+# %%
+# Build main results table with PoM mean and 95% CI (no p-values)
+main_table = pd.DataFrame([
+    bootstrap_result_to_row("XGBoost", bootstrap_xgb),
+    bootstrap_result_to_row("XGBoost Wrong-sign", bootstrap_xgb_wrong),
+    bootstrap_result_to_row("LightGBM", bootstrap_lgb),
+    bootstrap_result_to_row("CatBoost", bootstrap_cb),
+])
+
+print("\nMain PoM results table (means, 95% CIs):")
+print(main_table.round(4).to_string(index=False))
+
+
+# PoM violin plots across libraries (AUC and Brier)
+_bootstrap_map = {
+    'XGBoost': bootstrap_xgb,
+    'XGBoost Wrong-sign': bootstrap_xgb_wrong,
+    'LightGBM': bootstrap_lgb,
+    'CatBoost': bootstrap_cb,
+}
+plot_pom_violin(_bootstrap_map, out_path_prefix='lending_club', subdirs=['lending_club'])
+
+# Reliability diagrams: one figure with 4 subplots
+_reliability_panels = [
+    ('XGBoost', {
+        'Unconstrained': y_proba_uncon,
+        'Constrained': y_proba_best,
+    }),
+    ('XGBoost Wrong-sign', {
+        'Unconstrained': y_proba_uncon,
+        'Wrong-sign': y_proba_wrong,
+    }),
+    ('LightGBM', {
+        'Unconstrained': y_proba_lgb_uncon,
+        'Constrained': y_proba_lgb_best,
+    }),
+    ('CatBoost', {
+        'Unconstrained': y_proba_cb_uncon,
+        'Constrained': y_proba_cb_best,
+    }),
+]
+plot_reliability_grid(y_test, _reliability_panels, out_path_prefix='lending_club', subdirs=['lending_club'])
+
+# ICE/PDP for a couple of constrained features with XGBoost (use LC features)
+_constrained_feats = ["dti_n", "fico_n", "revenue"]
+
+# Human-friendly descriptions for LC features
+feat_desc = {
+      "dti_n": "Debt-to-income ratio (higher = riskier)",
+      "fico_n": "FICO score (higher = safer)",
+      "revenue": "Annual income (higher = safer)",
+  }
+
+plot_ice_pdp_custom(best_xgb_uncon, best_xgb_best, X_xgb, _constrained_feats,
+                    model_label='XGBoost', out_path_prefix='lending_club_xgb', subdirs=['lending_club'],
+                    feature_desc_map=feat_desc, grid_resolution=60, num_ice=300)
+
+# Optional: generate ICE/PDP for many features (batch pages) so you can pick best
+GENERATE_ALL_ICE_PDP = True
+if GENERATE_ALL_ICE_PDP:
+    from monotonicity_core import batch_plot_ice_pdp
+    # XGBoost
+    batch_plot_ice_pdp(best_xgb_uncon, best_xgb_best, X_xgb, list(X_xgb.columns),
+                       model_label='XGBoost', out_path_prefix='lending_club_xgb_all', subdirs=['lending_club'],
+                       feature_desc_map=feat_desc, grid_resolution=60, num_ice=250, chunk_size=6)
+    # LightGBM
+    batch_plot_ice_pdp(best_lgb_uncon, best_lgb_best, X_train_lgb, list(X_train_lgb.columns),
+                       model_label='LightGBM', out_path_prefix='lending_club_lgb_all', subdirs=['lending_club'],
+                       feature_desc_map=None, grid_resolution=60, num_ice=250, chunk_size=6)
+    # CatBoost
+    batch_plot_ice_pdp(best_cb_uncon, best_cb_best, X, list(X.columns),
+                       model_label='CatBoost', out_path_prefix='lending_club_cb_all', subdirs=['lending_club'],
+                       feature_desc_map=None, grid_resolution=60, num_ice=250, chunk_size=6)
+# %%
+# %%
+# Save structured results for paper writing
+RESULTS_DIR = BASE_DIR / 'results' / 'lending_club'
+RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+
+# 1) Dataset summary (Table 1)
+dataset_summary.to_csv(RESULTS_DIR / 'dataset_summary.csv', index=False)
+
+# 2) Main PoM results table (means, SE, 95% CI) (Table 2)
+main_table.round(6).to_csv(RESULTS_DIR / 'pom_results_table.csv', index=False)
+
+# 3) Raw metrics comparison for all models
+results_df.round(6).to_csv(RESULTS_DIR / 'raw_metrics_comparison.csv', index=False)
+
+# 4) Bootstrap summary table (per-library means/SE/CIs, one row per library)
+_bootstrap_summary_df = pd.concat([
+    bootstrap_summary_to_df('XGBoost', bootstrap_xgb),
+    bootstrap_summary_to_df('XGBoost Wrong-sign', bootstrap_xgb_wrong),
+    bootstrap_summary_to_df('LightGBM', bootstrap_lgb),
+    bootstrap_summary_to_df('CatBoost', bootstrap_cb),
+], ignore_index=True)
+_bootstrap_summary_df.round(6).to_csv(RESULTS_DIR / 'pom_bootstrap_summary.csv', index=False)
+
+# 5) Bootstrap raw samples (long format, for custom plots/stats if needed)
+_bootstrap_long = pd.concat([
+    samples_to_long('XGBoost', bootstrap_xgb),
+    samples_to_long('XGBoost Wrong-sign', bootstrap_xgb_wrong),
+    samples_to_long('LightGBM', bootstrap_lgb),
+    samples_to_long('CatBoost', bootstrap_cb),
+], ignore_index=True)
+_bootstrap_long.to_csv(RESULTS_DIR / 'bootstrap_samples_long.csv', index=False)
+
+# 6) Monotone constraints specification (feature -> sign)
+constraints_spec = pd.DataFrame([{'Feature': f, 'Constraint': s} for f, s in monotone_constraints_best.items()])
+constraints_spec.to_csv(RESULTS_DIR / 'monotone_constraints_spec.csv', index=False)
+
+# 7) Best hyperparameters per fitted model
+_hyperparams = []
+for name, model in [
+    ('XGBoost Unconstrained', best_xgb_uncon),
+    ('XGBoost Constrained', best_xgb_best),
+    ('XGBoost Wrong-sign', best_xgb_wrong),
+    ('LightGBM Unconstrained', best_lgb_uncon),
+    ('LightGBM Constrained', best_lgb_best),
+    ('CatBoost Unconstrained', best_cb_uncon),
+    ('CatBoost Constrained', best_cb_best),
+]:
+    p = model.get_params()
+    p = {k: (str(v) if isinstance(v, (list, dict, tuple)) else v) for k, v in p.items()}
+    p['Model'] = name
+    _hyperparams.append(p)
+pd.DataFrame(_hyperparams).to_csv(RESULTS_DIR / 'best_hyperparameters.csv', index=False)
+
+# 8) Run-level summary JSON for easy copy/paste
+summary = {
+    'dataset': 'Lending Club (Zenodo)',
+    'seed': SEED,
+    'n_samples': int(len(X)),
+    'n_features': int(X.shape[1]),
+    'positive_rate': float(df['Default'].mean()),
+    'temporal': True,
+}
+with open(RESULTS_DIR / 'summary_statistics.json', 'w') as f:
+    json.dump(summary, f, indent=2)
+
+print(f"Saved structured results to {RESULTS_DIR}")# %%
+# %%
